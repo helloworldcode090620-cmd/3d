@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 粒子交互系统 - 稳定状态控制</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; }
+        
+        /* 视频预览窗口 */
+        #video-container {
+            position: absolute; top: 20px; left: 20px;
+            width: 160px; height: 120px;
+            border-radius: 12px; overflow: hidden;
+            border: 2px solid rgba(255, 255, 255, 0.2); z-index: 10;
+            transform: scaleX(-1); opacity: 0.8;
+            box-shadow: 0 0 15px rgba(0,0,0,0.5); transition: all 0.3s;
+        }
+        #video-container.active {
+            border-color: #00ffff;
+            box-shadow: 0 0 20px rgba(0, 255, 255, 0.4);
+        }
+        #input-video { width: 100%; height: 100%; object-fit: cover; }
+
+        /* 加载提示 */
+        #loading {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: white; font-size: 24px; text-align: center;
+            pointer-events: none; transition: opacity 0.5s; z-index: 20;
+        }
+
+        /* 底部动态指令栏 */
+        #guide-panel {
+            position: absolute; bottom: 40px; left: 50%;
+            transform: translateX(-50%);
+            background: rgba(20, 20, 20, 0.85); backdrop-filter: blur(10px);
+            padding: 15px 30px; border-radius: 30px;
+            border: 1px solid rgba(255,255,255,0.1); color: white;
+            display: flex; align-items: center; gap: 15px;
+            z-index: 10; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            transition: all 0.3s ease; min-width: 280px; justify-content: center;
+        }
+        #guide-icon { font-size: 28px; animation: pulse 2s infinite; }
+        #guide-text { font-size: 16px; font-weight: 500; letter-spacing: 1px; }
+        #guide-sub { font-size: 12px; color: #888; margin-top: 4px; }
+        .text-group { display: flex; flex-direction: column; }
+
+        @keyframes pulse {
+            0% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.1); opacity: 0.8; }
+            100% { transform: scale(1); opacity: 1; }
+        }
+    </style>
+    
+    <script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.154.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.154.0/examples/jsm/",
+          "lil-gui": "https://unpkg.com/lil-gui@0.18.0/dist/lil-gui.esm.min.js"
+        }
+      }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loading">正在启动摄像头和 AI 模型...<br><span style="font-size:16px; opacity:0.7">请允许摄像头权限</span></div>
+    <div id="video-container"><video id="input-video" playsinline></video></div>
+    <div id="guide-panel">
+        <div id="guide-icon">👋</div>
+        <div class="text-group">
+            <div id="guide-text">系统初始化中...</div>
+            <div id="guide-sub">请稍候</div>
+        </div>
+    </div>
+
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, particles, geometry, material;
+        const particleCount = 15000;
+        const positions = []; 
+        const targetPositions = []; 
+        
+        // 交互状态
+        let currentScaleFactor = 1.2; // 粒子当前的缩放因子（稳定状态）
+        let targetScaleFactor = 1.2;  // 粒子目标缩放因子
+        let currentRotationSpeed = 0.00; // 粒子当前的旋转速度（稳定状态）
+        
+        const params = {
+            shape: 'Heart',
+            color: '#00ffff',
+            particleSize: 0.08,
+            rotationSpeed: 0.2,
+            maxRotationSpeed: 0.05, // 双手张开的最大旋转速度
+            sensitivity: 1.5,
+            minScale: 0.6,
+            maxScale: 2.5
+        };
+
+        const guideIcon = document.getElementById('guide-icon');
+        const guideText = document.getElementById('guide-text');
+        const guideSub = document.getElementById('guide-sub');
+        const videoContainer = document.getElementById('video-container');
+
+        // --- UI 和指令更新 ---
+        function updateInstructions(numHands, rotationState, scaleState) {
+            videoContainer.classList.toggle('active', numHands > 0);
+
+            if (numHands === 0) {
+                guideIcon.innerText = "⏸️"; 
+                guideText.innerText = "系统暂停"; 
+                guideSub.innerText = "请举起手开始交互";
+            } else if (numHands === 1) {
+                guideIcon.innerText = "🤏";
+                guideText.innerText = "单手控制缩放";
+                guideSub.innerText = scaleState === 'IN' ? '握拳缩小 (凝聚)' : 
+                                     scaleState === 'OUT' ? '张开放大 (爆发)' : '保持当前大小';
+            } else { // numHands === 2
+                let rotIcon = rotationState === 'ROTATE' ? '🌀' : '🔕';
+                let rotText = rotationState === 'ROTATE' ? '双手拉开，加速旋转' : 
+                              rotationState === 'STOP' ? '双手靠近，减速停止' : '保持当前转速';
+                
+                let scaleText = scaleState === 'IN' ? '凝聚' : 
+                                scaleState === 'OUT' ? '爆发' : '稳定';
+
+                guideIcon.innerText = rotIcon;
+                guideText.innerText = rotText;
+                guideSub.innerText = `单手开合控制缩放：${scaleText}`;
+            }
+        }
+        
+        function initThree() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 8;
+            camera.position.y = 2;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            const controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.autoRotate = false;
+
+            geometry = new THREE.BufferGeometry();
+            const initialPos = new Float32Array(particleCount * 3);
+            
+            for (let i = 0; i < particleCount; i++) {
+                initialPos[i * 3] = (Math.random() - 0.5) * 10;
+                initialPos[i * 3 + 1] = (Math.random() - 0.5) * 10;
+                initialPos[i * 3 + 2] = (Math.random() - 0.5) * 10;
+                
+                positions.push(new THREE.Vector3(initialPos[i*3], initialPos[i*3+1], initialPos[i*3+2]));
+                targetPositions.push(new THREE.Vector3(initialPos[i*3], initialPos[i*3+1], initialPos[i*3+2]));
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(initialPos, 3));
+            material = new THREE.PointsMaterial({
+                color: params.color,
+                size: params.particleSize,
+                sizeAttenuation: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.8
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+            
+            updateShape('Heart');
+            window.addEventListener('resize', onWindowResize);
+            initGUI(controls);
+        }
+        
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // 形状生成函数 (略)
+        function getShapePosition(type, i) {
+            const p = new THREE.Vector3();
+            const idx = i / particleCount; 
+            switch (type) {
+                case 'Heart':
+                    const t = Math.random() * Math.PI * 2;
+                    const x = 16 * Math.pow(Math.sin(t), 3);
+                    const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                    const scale = 0.15;
+                    const z = (Math.random() - 0.5) * 4; 
+                    p.set(x * scale, y * scale, z);
+                    break;
+                case 'Sphere':
+                    const rad = 2.5;
+                    const phiS = Math.acos(-1 + (2 * i) / particleCount);
+                    const thetaS = Math.sqrt(particleCount * Math.PI) * phiS;
+                    p.setFromSphericalCoords(rad, phiS, thetaS);
+                    break;
+                case 'Saturn':
+                    if (i < particleCount * 0.3) {
+                        const r = 1.5;
+                        p.set((Math.random()-0.5)*r*2, (Math.random()-0.5)*r*2, (Math.random()-0.5)*r*2);
+                        if(p.length() > r) p.normalize().multiplyScalar(r);
+                    } else {
+                        const angle = Math.random() * Math.PI * 2;
+                        const dist = 2.2 + Math.random() * 2.5;
+                        p.set(Math.cos(angle) * dist, (Math.random() - 0.5) * 0.1, Math.sin(angle) * dist);
+                        p.applyAxisAngle(new THREE.Vector3(1, 0, 1).normalize(), 0.4);
+                    }
+                    break;
+                case 'Flower':
+                    const k = 4;
+                    const ang = idx * Math.PI * 2 * 20;
+                    const rF = Math.cos(k * ang) + 2;
+                    p.x = rF * Math.cos(ang);
+                    p.y = (idx - 0.5) * 4;
+                    p.z = rF * Math.sin(ang);
+                    break;
+                case 'Meditator':
+                     if (i < particleCount * 0.15) {
+                         const r = 0.8;
+                         p.set((Math.random()-0.5)*2, (Math.random()-0.5)*2, (Math.random()-0.5)*2);
+                         p.normalize().multiplyScalar(r);
+                         p.y += 2.0;
+                     } else {
+                         const angle = Math.random() * Math.PI * 2;
+                         const h = Math.random() * 3;
+                         const radiusAtH = 2.5 * (h / 3);
+                         p.x = Math.cos(angle) * radiusAtH;
+                         p.z = Math.sin(angle) * radiusAtH;
+                         p.y = 1.2 - h;
+                     }
+                    break;
+                case 'Fireworks':
+                    p.set((Math.random()-0.5)*10, (Math.random()-0.5)*10, (Math.random()-0.5)*10);
+                    break;
+            }
+            return p;
+        }
+
+        function updateShape(type) {
+            for (let i = 0; i < particleCount; i++) {
+                const pos = getShapePosition(type, i);
+                targetPositions[i].copy(pos);
+            }
+        }
+        
+        function initGUI(controls) {
+            const gui = new GUI({ title: '控制面板' });
+            gui.add(params, 'shape', ['Heart', 'Saturn', 'Flower', 'Meditator', 'Fireworks']).name('切换模型').onChange(val => updateShape(val));
+            gui.addColor(params, 'color').name('粒子颜色').onChange(val => material.color.set(val));
+            gui.add(params, 'particleSize', 0.01, 0.3).name('粒子大小').onChange(val => material.size = val);
+            
+            const folder = gui.addFolder('交互参数');
+            folder.add(params, 'sensitivity', 0.5, 3.0).name('单手灵敏度');
+            folder.add(params, 'maxRotationSpeed', 0.01, 0.1).name('最大转速');
+            folder.add(params, 'minScale', 0.1, 1.0).name('最小缩放(握拳)');
+            folder.add(params, 'maxScale', 1.0, 4.0).name('最大缩放(张开)');
+        }
+
+
+        // --- MediaPipe 手势识别 ---
+        function initMediaPipe() {
+            const videoElement = document.getElementById('input-video');
+
+            const hands = new Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 0, 
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(onHandsResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 320,
+                height: 240
+            });
+            
+            cameraUtils.start()
+                .then(() => {
+                    document.getElementById('loading').style.opacity = 0;
+                    updateInstructions(0, 'NONE', 'NONE');
+                })
+                .catch(err => {
+                    document.getElementById('loading').innerHTML = "🚨 摄像头启动失败！请检查权限或设备连接。";
+                    console.error("摄像头启动失败：", err);
+                });
+        }
+
+        function onHandsResults(results) {
+            const numHands = results.multiHandLandmarks ? results.multiHandLandmarks.length : 0;
+            let currentScaleState = 'NEUTRAL'; // 用于UI
+            let currentRotationState = 'NEUTRAL'; // 用于UI
+            
+            let handOpenFactor = 0.2; // 默认值
+            let newTargetScaleFactor = targetScaleFactor; // 默认保持不变
+            let newTargetRotationSpeed = currentRotationSpeed; // 默认保持当前速度
+
+            // --- 1. 单手缩放控制 (基于第一只手) ---
+            if (numHands > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                const wrist = landmarks[0];
+                const tips = [4, 8, 12, 16, 20];
+                let totalDist = 0;
+                
+                tips.forEach(tipIdx => {
+                    const tip = landmarks[tipIdx];
+                    const d = Math.sqrt(
+                        Math.pow(tip.x - wrist.x, 2) + 
+                        Math.pow(tip.y - wrist.y, 2)
+                    );
+                    totalDist += d;
+                });
+                
+                const avgDist = totalDist / 5;
+                
+                // 归一化手势因子 (0 到 1)
+                handOpenFactor = (avgDist - 0.15) * 3.5 * params.sensitivity; 
+                handOpenFactor = Math.max(0, Math.min(1, handOpenFactor));
+
+                // 定义触发范围
+                const openThreshold = 0.7;
+                const closeThreshold = 0.3;
+
+                if (handOpenFactor > openThreshold) {
+                    // **张开放大**
+                    newTargetScaleFactor = THREE.MathUtils.lerp(params.minScale, params.maxScale, handOpenFactor);
+                    currentScaleState = 'OUT';
+                } else if (handOpenFactor < closeThreshold) {
+                    // **握拳缩小**
+                    newTargetScaleFactor = THREE.MathUtils.lerp(params.minScale, params.maxScale, handOpenFactor);
+                    currentScaleState = 'IN';
+                } 
+                // else: 处于中性区域 (0.3 - 0.7)，保持 currentScaleFactor 不变 (通过不更新 newTargetScaleFactor 实现)
+
+            } 
+
+            // --- 2. 双手旋转控制 (基于双手距离) ---
+            if (numHands === 2) {
+                const hand1 = results.multiHandLandmarks[0];
+                const hand2 = results.multiHandLandmarks[1];
+
+                const wrist1 = hand1[0];
+                const wrist2 = hand2[0];
+
+                const dist = Math.sqrt(
+                    Math.pow(wrist1.x - wrist2.x, 2) + 
+                    Math.pow(wrist1.y - wrist2.y, 2)
+                );
+                
+                const minAllowedDist = 0.15;
+                const maxAllowedDist = 0.8;
+                
+                let normalizedDist = (dist - minAllowedDist) / (maxAllowedDist - minAllowedDist);
+                normalizedDist = Math.max(0, Math.min(1, normalizedDist));
+
+                // 定义旋转加速/减速的触发范围
+                const rotateThreshold = 0.7;
+                const stopThreshold = 0.3;
+
+                if (normalizedDist > rotateThreshold) {
+                    // **双手拉开，加速旋转**
+                    newTargetRotationSpeed = THREE.MathUtils.lerp(
+                        0.00, 
+                        params.maxRotationSpeed, 
+                        normalizedDist
+                    );
+                    currentRotationState = 'ROTATE';
+                } else if (normalizedDist < stopThreshold) {
+                    // **双手靠近，减速停止**
+                    newTargetRotationSpeed = THREE.MathUtils.lerp(
+                        0.00, 
+                        params.maxRotationSpeed, 
+                        normalizedDist
+                    );
+                    currentRotationState = 'STOP';
+                }
+                // else: 处于中性区域 (0.3 - 0.7)，保持 currentRotationSpeed 不变 (通过不更新 newTargetRotationSpeed 实现)
+            }
+            
+            // --- 更新全局稳定状态变量 ---
+            targetScaleFactor = newTargetScaleFactor;
+            currentRotationSpeed = newTargetRotationSpeed;
+
+
+            updateInstructions(numHands, currentRotationState, currentScaleState);
+        }
+
+        // --- 动画循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 1. 平滑过渡缩放因子
+            // 只有当 targetScaleFactor != currentScaleFactor 时才会变化
+            currentScaleFactor += (targetScaleFactor - currentScaleFactor) * 0.1;
+
+            const positionsAttribute = geometry.attributes.position;
+            const currentPositions = positionsAttribute.array;
+
+            // 粒子缩放和抖动
+            const scaleFactor = currentScaleFactor; 
+            const jitter = (currentScaleFactor - params.minScale) * 0.01; // 抖动与当前大小成正比
+
+            for (let i = 0; i < particleCount; i++) {
+                const target = targetPositions[i];
+                const current = positions[i];
+
+                // 向目标形状移动
+                current.x += (target.x - current.x) * 0.05;
+                current.y += (target.y - current.y) * 0.05;
+                current.z += (target.z - current.z) * 0.05;
+
+                // 应用缩放和抖动
+                currentPositions[i * 3]     = current.x * scaleFactor + (Math.random()-0.5)*jitter;
+                currentPositions[i * 3 + 1] = current.y * scaleFactor + (Math.random()-0.5)*jitter;
+                currentPositions[i * 3 + 2] = current.z * scaleFactor + (Math.random()-0.5)*jitter;
+            }
+
+            positionsAttribute.needsUpdate = true;
+
+            // 2. 应用旋转 (稳定状态下保持当前速度)
+            particles.rotation.y += currentRotationSpeed; 
+            
+            renderer.render(scene, camera);
+        }
+
+        // 启动
+        initThree();
+        initMediaPipe();
+        animate();
+    </script>
+</body>
+</html>
